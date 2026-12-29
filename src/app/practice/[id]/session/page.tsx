@@ -1,6 +1,6 @@
 "use client";
 
-import React, { Suspense, useEffect, useState } from "react";
+import React, { Suspense, useCallback, useEffect, useState } from "react";
 import { useParams, useRouter, useSearchParams } from "next/navigation";
 import { NuveraShell } from "@/components/NuveraShell";
 import { PoseCameraStage } from "@/components/PoseCameraStage";
@@ -44,6 +44,13 @@ function SessionInner() {
   const mins = String(Math.floor(secondsLeft / 60)).padStart(2, "0");
   const secs = String(secondsLeft % 60).padStart(2, "0");
   const progressPct = Math.round(((stepIdx + 1) / totalSteps) * 100);
+
+  const handleCameraToggle = useCallback(
+    (enabled: boolean) => {
+      updatePrivacy({ camera: enabled });
+    },
+    [updatePrivacy]
+  );
 
   const handleNext = () => {
     if (stepIdx + 1 < totalSteps) {
@@ -133,7 +140,7 @@ function SessionInner() {
             timerText={`${mins}:${secs}`}
             voiceActive={voiceActive}
             defaultCameraOn={true}
-            onCameraToggle={(enabled) => updatePrivacy({ camera: enabled })}
+            onCameraToggle={handleCameraToggle}
           />
         </div>
 

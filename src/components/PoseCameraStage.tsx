@@ -16,6 +16,14 @@ interface PoseCameraStageProps {
 
 type Landmark = { x: number; y: number; z?: number; visibility?: number };
 
+type PoseLandmarkerInstance = {
+  detectForVideo: (
+    video: HTMLVideoElement,
+    timestampMs: number
+  ) => { landmarks?: Landmark[][] };
+  close: () => void;
+};
+
 const UPPER_BODY_CONNECTIONS: [number, number][] = [
   [11, 12], // shoulders
   [11, 13], // left upper arm
@@ -28,6 +36,71 @@ const UPPER_BODY_CONNECTIONS: [number, number][] = [
 ];
 
 const KEY_JOINTS = [11, 12, 13, 14, 15, 16, 23, 24];
+
+const WASM_BASE_URL =
+  "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.22-rc.20250304/wasm";
+const MODEL_ASSET_URL =
+  "https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker_lite/float16/1/pose_landmarker_lite.task";
+
+// Cache the initialized PoseLandmarker across step transitions & sessions
+// so camera tracking never tears down or re-downloads mid-practice.
+let cachedLandmarkerPromise: Promise<PoseLandmarkerInstance> | null = null;
+let cachedDelegate: "GPU" | "CPU" = "GPU";
+let globalLastTimestampMs = 0;
+
+async function getSharedPoseLandmarker(
+  forceCpu = false
+): Promise<PoseLandmarkerInstance> {
+  if (forceCpu && cachedDelegate === "GPU" && cachedLandmarkerPromise) {
+    try {
+      const prev = await cachedLandmarkerPromise;
+      prev.close();
+    } catch {
+      // ignore close errors on fallback
+    }
+    cachedLandmarkerPromise = null;
+    cachedDelegate = "CPU";
+  }
+
+  if (!cachedLandmarkerPromise) {
+    cachedLandmarkerPromise = (async () => {
+      const vision = await import("@mediapipe/tasks-vision");
+      const fileset = await vision.FilesetResolver.forVisionTasks(WASM_BASE_URL);
+
+      const createWithDelegate = async (delegate: "GPU" | "CPU") => {
+        return vision.PoseLandmarker.createFromOptions(fileset, {
+          baseOptions: {
+            modelAssetPath: MODEL_ASSET_URL,
+            delegate,
+          },
+          runningMode: "VIDEO",
+          numPoses: 1,
+          minPoseDetectionConfidence: 0.45,
+          minPosePresenceConfidence: 0.45,
+          minTrackingConfidence: 0.45,
+        });
+      };
+
+      if (forceCpu || cachedDelegate === "CPU") {
+        cachedDelegate = "CPU";
+        return createWithDelegate("CPU");
+      }
+
+      try {
+        cachedDelegate = "GPU";
+        return await createWithDelegate("GPU");
+      } catch {
+        cachedDelegate = "CPU";
+        return createWithDelegate("CPU");
+      }
+    })().catch((err) => {
+      cachedLandmarkerPromise = null;
+      throw err;
+    });
+  }
+
+  return cachedLandmarkerPromise;
+}
 
 export function PoseCameraStage({
   category,
@@ -52,9 +125,30 @@ export function PoseCameraStage({
   const baselineShoulderY = useRef<number | null>(null);
   const lastSpokenRef = useRef<string>("");
 
+  // Keep dynamic props in refs so the camera/RAF pipeline NEVER restarts
+  // on timer ticks (1s) or step transitions!
+  const categoryRef = useRef(category);
+  const stepIndexRef = useRef(stepIndex);
+  const onCameraToggleRef = useRef(onCameraToggle);
+
+  useEffect(() => {
+    categoryRef.current = category;
+    stepIndexRef.current = stepIndex;
+    onCameraToggleRef.current = onCameraToggle;
+  }, [category, stepIndex, onCameraToggle]);
+
+  // Reset posture baseline smoothly whenever moving to a new step
+  useEffect(() => {
+    baselineShoulderY.current = null;
+  }, [stepIndex, category]);
+
   // Optional gentle voice guidance when step changes
   useEffect(() => {
-    if (!voiceActive || typeof window === "undefined" || !("speechSynthesis" in window)) {
+    if (
+      !voiceActive ||
+      typeof window === "undefined" ||
+      !("speechSynthesis" in window)
+    ) {
       return;
     }
     const cue = `${stepTitle}. ${stepInstruction}`;
@@ -89,13 +183,36 @@ export function PoseCameraStage({
     let cancelled = false;
     let stream: MediaStream | null = null;
     let rafId = 0;
-    let poseLandmarker: {
-      detectForVideo: (
-        video: HTMLVideoElement,
-        timestampMs: number
-      ) => { landmarks?: Landmark[][] };
-      close: () => void;
-    } | null = null;
+
+    async function openCameraStream(): Promise<MediaStream> {
+      if (!navigator.mediaDevices?.getUserMedia) {
+        throw new Error("Camera API is not available on this browser.");
+      }
+      try {
+        return await navigator.mediaDevices.getUserMedia({
+          video: {
+            facingMode: "user",
+            width: { ideal: 640 },
+            height: { ideal: 480 },
+            frameRate: { ideal: 30, max: 30 },
+          },
+          audio: false,
+        });
+      } catch (firstErr) {
+        // Retry with generic constraints on devices that reject facingMode/resolution hints
+        if (
+          firstErr instanceof DOMException &&
+          (firstErr.name === "NotAllowedError" ||
+            firstErr.name === "PermissionDeniedError")
+        ) {
+          throw firstErr;
+        }
+        return navigator.mediaDevices.getUserMedia({
+          video: true,
+          audio: false,
+        });
+      }
+    }
 
     async function startLivePose() {
       try {
@@ -103,18 +220,7 @@ export function PoseCameraStage({
         setCameraError("");
         setStatusText("Starting AI Camera…");
 
-        if (!navigator.mediaDevices?.getUserMedia) {
-          throw new Error("Camera API is not available on this browser.");
-        }
-
-        stream = await navigator.mediaDevices.getUserMedia({
-          video: {
-            facingMode: "user",
-            width: { ideal: 640 },
-            height: { ideal: 960 },
-          },
-          audio: false,
-        });
+        stream = await openCameraStream();
 
         if (cancelled) {
           stream.getTracks().forEach((t) => t.stop());
@@ -126,66 +232,139 @@ export function PoseCameraStage({
         video.srcObject = stream;
         await video.play();
 
+        if (cancelled) return;
         setStatusText("Loading AI Pose Model…");
 
-        const vision = await import("@mediapipe/tasks-vision");
-        const fileset = await vision.FilesetResolver.forVisionTasks(
-          "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.22-rc.20250304/wasm"
-        );
+        let landmarker = await getSharedPoseLandmarker(false);
         if (cancelled) return;
 
-        poseLandmarker = await vision.PoseLandmarker.createFromOptions(fileset, {
-          baseOptions: {
-            modelAssetPath:
-              "https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker_lite/float16/1/pose_landmarker_lite.task",
-            delegate: "GPU",
-          },
-          runningMode: "VIDEO",
-          numPoses: 1,
-        });
-
-        if (cancelled) {
-          poseLandmarker.close();
-          return;
-        }
-
         setStatusText("Live AI Tracking");
-        let lastTime = -1;
+
+        let lastVideoTime = -1;
+        let lastInferenceAt = 0;
+        let lastDetectedAt = 0;
+        let lastTipUpdateAt = 0;
+        let lastRenderedTip = "";
+        let lastRenderedAligned = false;
+        let consecutiveDetectErrors = 0;
+        let switchingDelegate = false;
+
+        let smoothedLandmarks: Landmark[] | null = null;
+        let latestAligned = true;
+
+        const updateGuidancePill = (msg: string, aligned: boolean) => {
+          const now = performance.now();
+          if (
+            msg === lastRenderedTip &&
+            aligned === lastRenderedAligned
+          ) {
+            return;
+          }
+          if (now - lastTipUpdateAt < 240 && lastRenderedTip !== "") {
+            return;
+          }
+          lastTipUpdateAt = now;
+          lastRenderedTip = msg;
+          lastRenderedAligned = aligned;
+          setPostureTip(msg);
+          setIsAligned(aligned);
+        };
 
         const renderFrame = () => {
           if (cancelled) return;
+
           const v = videoRef.current;
           const c = canvasRef.current;
-          if (v && c && v.readyState >= 2) {
-            if (c.width !== v.videoWidth || c.height !== v.videoHeight) {
-              c.width = v.videoWidth || 480;
-              c.height = v.videoHeight || 640;
+
+          if (v && c) {
+            // Recover automatically if mobile browser paused video playback briefly
+            if (v.paused && !v.ended && v.srcObject) {
+              v.play().catch(() => {});
             }
-            const ctx = c.getContext("2d");
-            if (ctx) {
-              ctx.clearRect(0, 0, c.width, c.height);
+
+            if (v.readyState >= 2 && v.videoWidth > 0 && v.videoHeight > 0) {
+              if (c.width !== v.videoWidth || c.height !== v.videoHeight) {
+                c.width = v.videoWidth;
+                c.height = v.videoHeight;
+              }
+
               const now = performance.now();
-              if (now !== lastTime && poseLandmarker) {
-                lastTime = now;
-                const result = poseLandmarker.detectForVideo(v, now);
-                const lm = result.landmarks?.[0];
-                if (lm && lm.length > 24) {
-                  const guidance = evaluateMovement(
-                    category,
-                    stepIndex,
-                    lm,
-                    baselineShoulderY
+
+              // Run ML detection only when video delivers a new frame (and throttled >= 28ms)
+              if (
+                !switchingDelegate &&
+                v.currentTime !== lastVideoTime &&
+                now - lastInferenceAt >= 28
+              ) {
+                lastVideoTime = v.currentTime;
+                lastInferenceAt = now;
+
+                // Strictly monotonic timestamp required by MediaPipe VIDEO mode
+                const ts = Math.max(
+                  globalLastTimestampMs + 1,
+                  Math.round(now)
+                );
+                globalLastTimestampMs = ts;
+
+                try {
+                  const result = landmarker.detectForVideo(v, ts);
+                  consecutiveDetectErrors = 0;
+                  const lm = result.landmarks?.[0];
+
+                  if (lm && lm.length > 24) {
+                    lastDetectedAt = now;
+                    smoothedLandmarks = smoothLandmarks(smoothedLandmarks, lm);
+
+                    const guidance = evaluateMovement(
+                      categoryRef.current,
+                      stepIndexRef.current,
+                      smoothedLandmarks,
+                      baselineShoulderY
+                    );
+                    latestAligned = guidance.aligned;
+                    updateGuidancePill(guidance.message, guidance.aligned);
+                  } else if (now - lastDetectedAt > 500) {
+                    smoothedLandmarks = null;
+                    updateGuidancePill(
+                      "Step slightly back so your shoulders fit in frame",
+                      false
+                    );
+                  }
+                } catch {
+                  consecutiveDetectErrors += 1;
+                  if (consecutiveDetectErrors >= 3 && cachedDelegate === "GPU") {
+                    switchingDelegate = true;
+                    getSharedPoseLandmarker(true)
+                      .then((cpuModel) => {
+                        if (!cancelled) {
+                          landmarker = cpuModel;
+                          consecutiveDetectErrors = 0;
+                        }
+                      })
+                      .catch(() => {})
+                      .finally(() => {
+                        switchingDelegate = false;
+                      });
+                  }
+                }
+              }
+
+              const ctx = c.getContext("2d");
+              if (ctx) {
+                ctx.clearRect(0, 0, c.width, c.height);
+                if (smoothedLandmarks && now - lastDetectedAt <= 600) {
+                  drawCyanPose(
+                    ctx,
+                    smoothedLandmarks,
+                    c.width,
+                    c.height,
+                    latestAligned
                   );
-                  setPostureTip(guidance.message);
-                  setIsAligned(guidance.aligned);
-                  drawCyanPose(ctx, lm, c.width, c.height, guidance.aligned);
-                } else {
-                  setIsAligned(false);
-                  setPostureTip("Step slightly back so your shoulders fit in frame");
                 }
               }
             }
           }
+
           rafId = requestAnimationFrame(renderFrame);
         };
 
@@ -199,7 +378,7 @@ export function PoseCameraStage({
         setPostureTip("");
         setIsAligned(false);
         setLiveCamera(false);
-        onCameraToggle?.(false);
+        onCameraToggleRef.current?.(false);
       }
     }
 
@@ -208,16 +387,11 @@ export function PoseCameraStage({
     return () => {
       cancelled = true;
       if (rafId) cancelAnimationFrame(rafId);
-      if (stream) stream.getTracks().forEach((t) => t.stop());
-      if (poseLandmarker) {
-        try {
-          poseLandmarker.close();
-        } catch {
-          // ignore
-        }
+      if (stream) {
+        stream.getTracks().forEach((t) => t.stop());
       }
     };
-  }, [liveCamera, category, stepIndex, onCameraToggle]);
+  }, [liveCamera]);
 
   const toggleMode = () => {
     const next = !liveCamera;
@@ -228,7 +402,7 @@ export function PoseCameraStage({
       setIsAligned(false);
       setCameraError("");
     }
-    onCameraToggle?.(next);
+    onCameraToggleRef.current?.(next);
   };
 
   const fallbackImg =
@@ -247,6 +421,7 @@ export function PoseCameraStage({
               ref={videoRef}
               playsInline
               muted
+              autoPlay
               className="absolute inset-0 w-full h-full object-cover -scale-x-100"
             />
             <canvas
@@ -382,6 +557,29 @@ export function PoseCameraStage({
   );
 }
 
+/** Smooths raw webcam landmarks with exponential moving average to remove jitter. */
+function smoothLandmarks(
+  prev: Landmark[] | null,
+  next: Landmark[],
+  alpha = 0.42
+): Landmark[] {
+  if (!prev || prev.length !== next.length) {
+    return next.map((p) => ({ ...p }));
+  }
+  return next.map((p, idx) => {
+    const old = prev[idx];
+    const vis = p.visibility ?? 1;
+    // Slightly heavier smoothing when visibility dips to avoid sudden jumps
+    const a = vis < 0.4 ? alpha * 0.45 : alpha;
+    return {
+      x: old.x * (1 - a) + p.x * a,
+      y: old.y * (1 - a) + p.y * a,
+      z: p.z !== undefined && old.z !== undefined ? old.z * (1 - a) + p.z * a : p.z,
+      visibility: vis,
+    };
+  });
+}
+
 function evaluateMovement(
   category: string,
   stepIndex: number,
@@ -496,61 +694,82 @@ function drawCyanPose(
   h: number,
   aligned: boolean
 ) {
-  ctx.save();
-  ctx.shadowColor = aligned ? "#34D399" : "#F59E0B";
-  ctx.shadowBlur = 12;
-  ctx.strokeStyle = aligned ? "#5CF2DB" : "#FCD34D";
-  ctx.lineWidth = 3;
-
   const lSh = lm[11];
   const rSh = lm[12];
-  const neckX = ((lSh.x + rSh.x) / 2) * w;
-  const neckY = ((lSh.y + rSh.y) / 2 - 0.06) * h;
-
-  ctx.beginPath();
-  ctx.moveTo(neckX, neckY);
-  ctx.lineTo(lSh.x * w, lSh.y * h);
-  ctx.moveTo(neckX, neckY);
-  ctx.lineTo(rSh.x * w, rSh.y * h);
-  ctx.stroke();
-
   const lHip = lm[23];
   const rHip = lm[24];
-  const hipMidX = ((lHip.x + rHip.x) / 2) * w;
-  const hipMidY = ((lHip.y + rHip.y) / 2) * h;
+  const nose = lm[0];
+
   const shMidX = ((lSh.x + rSh.x) / 2) * w;
   const shMidY = ((lSh.y + rSh.y) / 2) * h;
+  const neckX = shMidX;
+  const neckY = ((lSh.y + rSh.y) / 2 - 0.06) * h;
+  const hipMidX = ((lHip.x + rHip.x) / 2) * w;
+  const hipMidY = ((lHip.y + rHip.y) / 2) * h;
 
-  ctx.beginPath();
-  ctx.moveTo(shMidX, shMidY);
-  ctx.lineTo(hipMidX, hipMidY);
+  const traceSkeletonPath = () => {
+    ctx.beginPath();
+    ctx.moveTo(neckX, neckY);
+    ctx.lineTo(lSh.x * w, lSh.y * h);
+    ctx.moveTo(neckX, neckY);
+    ctx.lineTo(rSh.x * w, rSh.y * h);
+    ctx.moveTo(shMidX, shMidY);
+    ctx.lineTo(hipMidX, hipMidY);
+
+    for (const [a, b] of UPPER_BODY_CONNECTIONS) {
+      const p1 = lm[a];
+      const p2 = lm[b];
+      if (!p1 || !p2) continue;
+      ctx.moveTo(p1.x * w, p1.y * h);
+      ctx.lineTo(p2.x * w, p2.y * h);
+    }
+  };
+
+  ctx.save();
+  ctx.lineCap = "round";
+  ctx.lineJoin = "round";
+
+  // Pass 1: Fast hardware-friendly soft halo (avoids expensive ctx.shadowBlur per frame)
+  traceSkeletonPath();
+  ctx.strokeStyle = aligned
+    ? "rgba(52, 211, 153, 0.28)"
+    : "rgba(245, 158, 11, 0.28)";
+  ctx.lineWidth = 9;
   ctx.stroke();
 
-  for (const [a, b] of UPPER_BODY_CONNECTIONS) {
-    const p1 = lm[a];
-    const p2 = lm[b];
-    if (!p1 || !p2) continue;
-    ctx.beginPath();
-    ctx.moveTo(p1.x * w, p1.y * h);
-    ctx.lineTo(p2.x * w, p2.y * h);
-    ctx.stroke();
-  }
+  // Pass 2: Crisp glowing skeleton core
+  traceSkeletonPath();
+  ctx.strokeStyle = aligned ? "#5CF2DB" : "#FCD34D";
+  ctx.lineWidth = 3;
+  ctx.stroke();
 
-  // Draw head/eye tracking dot too
-  const nose = lm[0];
-  ctx.fillStyle = aligned ? "#A7FBF0" : "#FDE68A";
-  const points = [
+  const points: [number, number][] = [
     [nose.x * w, nose.y * h],
     [neckX, neckY],
     [shMidX, shMidY],
     [hipMidX, hipMidY],
-    ...KEY_JOINTS.map((i) => [lm[i].x * w, lm[i].y * h]),
+    ...KEY_JOINTS.map((i): [number, number] => [lm[i].x * w, lm[i].y * h]),
   ];
 
+  // Outer joint glow dots
+  ctx.fillStyle = aligned
+    ? "rgba(92, 242, 219, 0.32)"
+    : "rgba(252, 211, 77, 0.32)";
+  ctx.beginPath();
   for (const [px, py] of points) {
-    ctx.beginPath();
-    ctx.arc(px, py, 6, 0, Math.PI * 2);
-    ctx.fill();
+    ctx.moveTo(px + 9, py);
+    ctx.arc(px, py, 9, 0, Math.PI * 2);
   }
+  ctx.fill();
+
+  // Crisp inner joint dots
+  ctx.fillStyle = aligned ? "#A7FBF0" : "#FDE68A";
+  ctx.beginPath();
+  for (const [px, py] of points) {
+    ctx.moveTo(px + 5.5, py);
+    ctx.arc(px, py, 5.5, 0, Math.PI * 2);
+  }
+  ctx.fill();
+
   ctx.restore();
 }
