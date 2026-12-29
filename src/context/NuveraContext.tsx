@@ -78,7 +78,7 @@ const DEFAULT_STATE: NuveraPersistedState = {
   snoozedMinutes: null,
   completedIds: [],
   privacy: {
-    camera: false,
+    camera: true,
     notifications: true,
     calendar: false,
   },

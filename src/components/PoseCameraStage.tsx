@@ -6,14 +6,16 @@ import { ASSETS } from "@/lib/assets";
 interface PoseCameraStageProps {
   category: string;
   stepIndex: number;
+  stepTitle: string;
+  stepInstruction: string;
   timerText: string;
+  voiceActive?: boolean;
   defaultCameraOn?: boolean;
   onCameraToggle?: (enabled: boolean) => void;
 }
 
 type Landmark = { x: number; y: number; z?: number; visibility?: number };
 
-// Upper-body + torso connections matching the Figma cyan skeleton overlay
 const UPPER_BODY_CONNECTIONS: [number, number][] = [
   [11, 12], // shoulders
   [11, 13], // left upper arm
@@ -30,17 +32,56 @@ const KEY_JOINTS = [11, 12, 13, 14, 15, 16, 23, 24];
 export function PoseCameraStage({
   category,
   stepIndex,
+  stepTitle,
+  stepInstruction,
   timerText,
-  defaultCameraOn = false,
+  voiceActive = true,
+  defaultCameraOn = true,
   onCameraToggle,
 }: PoseCameraStageProps) {
   const [liveCamera, setLiveCamera] = useState(defaultCameraOn);
-  const [statusText, setStatusText] = useState<string>("Demonstration");
+  const [statusText, setStatusText] = useState<string>(
+    defaultCameraOn ? "Starting AI Camera…" : "Demonstration"
+  );
   const [postureTip, setPostureTip] = useState<string>("");
+  const [isAligned, setIsAligned] = useState<boolean>(false);
   const [cameraError, setCameraError] = useState<string>("");
 
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const baselineShoulderY = useRef<number | null>(null);
+  const lastSpokenRef = useRef<string>("");
+
+  // Optional gentle voice guidance when step changes
+  useEffect(() => {
+    if (!voiceActive || typeof window === "undefined" || !("speechSynthesis" in window)) {
+      return;
+    }
+    const cue = `${stepTitle}. ${stepInstruction}`;
+    if (lastSpokenRef.current === cue) return;
+    lastSpokenRef.current = cue;
+    try {
+      window.speechSynthesis.cancel();
+      const utter = new SpeechSynthesisUtterance(cue);
+      utter.rate = 0.92;
+      utter.pitch = 1.0;
+      window.speechSynthesis.speak(utter);
+    } catch {
+      // Ignore speech synthesis errors on restricted browsers
+    }
+  }, [stepTitle, stepInstruction, voiceActive]);
+
+  useEffect(() => {
+    return () => {
+      if (typeof window !== "undefined" && "speechSynthesis" in window) {
+        try {
+          window.speechSynthesis.cancel();
+        } catch {
+          // ignore
+        }
+      }
+    };
+  }, []);
 
   useEffect(() => {
     if (!liveCamera) return;
@@ -60,14 +101,18 @@ export function PoseCameraStage({
       try {
         if (cancelled) return;
         setCameraError("");
-        setStatusText("Starting camera…");
+        setStatusText("Starting AI Camera…");
 
         if (!navigator.mediaDevices?.getUserMedia) {
-          throw new Error("Camera API is not supported in this browser.");
+          throw new Error("Camera API is not available on this browser.");
         }
 
         stream = await navigator.mediaDevices.getUserMedia({
-          video: { facingMode: "user", width: { ideal: 640 }, height: { ideal: 960 } },
+          video: {
+            facingMode: "user",
+            width: { ideal: 640 },
+            height: { ideal: 960 },
+          },
           audio: false,
         });
 
@@ -81,7 +126,7 @@ export function PoseCameraStage({
         video.srcObject = stream;
         await video.play();
 
-        setStatusText("Loading AI pose…");
+        setStatusText("Loading AI Pose Model…");
 
         const vision = await import("@mediapipe/tasks-vision");
         const fileset = await vision.FilesetResolver.forVisionTasks(
@@ -125,19 +170,18 @@ export function PoseCameraStage({
                 const result = poseLandmarker.detectForVideo(v, now);
                 const lm = result.landmarks?.[0];
                 if (lm && lm.length > 24) {
-                  drawCyanPose(ctx, lm, c.width, c.height);
-                  const leftShoulder = lm[11];
-                  const rightShoulder = lm[12];
-                  const tilt = leftShoulder.y - rightShoulder.y;
-                  if (Math.abs(tilt) < 0.03) {
-                    setPostureTip("Shoulders level & relaxed ✓");
-                  } else if (tilt > 0.03) {
-                    setPostureTip("Gently relax your right shoulder");
-                  } else {
-                    setPostureTip("Gently relax your left shoulder");
-                  }
+                  const guidance = evaluateMovement(
+                    category,
+                    stepIndex,
+                    lm,
+                    baselineShoulderY
+                  );
+                  setPostureTip(guidance.message);
+                  setIsAligned(guidance.aligned);
+                  drawCyanPose(ctx, lm, c.width, c.height, guidance.aligned);
                 } else {
-                  setPostureTip("Position your shoulders in frame");
+                  setIsAligned(false);
+                  setPostureTip("Step slightly back so your shoulders fit in frame");
                 }
               }
             }
@@ -149,9 +193,11 @@ export function PoseCameraStage({
       } catch (err) {
         if (cancelled) return;
         const msg =
-          err instanceof Error ? err.message : "Could not access camera.";
+          err instanceof Error ? err.message : "Camera permission was denied.";
         setCameraError(msg);
         setStatusText("Demonstration");
+        setPostureTip("");
+        setIsAligned(false);
         setLiveCamera(false);
         onCameraToggle?.(false);
       }
@@ -171,7 +217,7 @@ export function PoseCameraStage({
         }
       }
     };
-  }, [liveCamera, onCameraToggle]);
+  }, [liveCamera, category, stepIndex, onCameraToggle]);
 
   const toggleMode = () => {
     const next = !liveCamera;
@@ -179,6 +225,7 @@ export function PoseCameraStage({
     if (!next) {
       setStatusText("Demonstration");
       setPostureTip("");
+      setIsAligned(false);
       setCameraError("");
     }
     onCameraToggle?.(next);
@@ -214,7 +261,6 @@ export function PoseCameraStage({
               alt="Guided posture demonstration with AI skeleton overlay"
               className="absolute inset-0 w-full h-full object-cover"
             />
-            {/* Figma-faithful cyan AI posture skeleton overlay */}
             <svg
               viewBox="0 0 360 460"
               className="absolute inset-0 w-full h-full pointer-events-none"
@@ -236,19 +282,14 @@ export function PoseCameraStage({
                 strokeLinecap="round"
                 opacity={stepIndex === 1 ? "0.9" : "0.95"}
               >
-                {/* Neck -> Shoulders */}
                 <line x1="180" y1="158" x2="106" y2="195" />
                 <line x1="180" y1="158" x2="254" y2="195" />
-                {/* Collarbone */}
                 <line x1="106" y1="195" x2="254" y2="195" />
-                {/* Spine */}
                 <line x1="180" y1="195" x2="180" y2="352" />
-                {/* Arms */}
                 <line x1="106" y1="195" x2="74" y2="296" />
                 <line x1="74" y1="296" x2="108" y2="365" />
                 <line x1="254" y1="195" x2="286" y2="296" />
                 <line x1="286" y1="296" x2="252" y2="365" />
-                {/* Hips */}
                 <line x1="125" y1="352" x2="235" y2="352" />
                 <line x1="108" y1="365" x2="180" y2="352" />
                 <line x1="252" y1="365" x2="180" y2="352" />
@@ -281,13 +322,13 @@ export function PoseCameraStage({
           </>
         )}
 
-        {/* Top-left AI Camera Mode Switch */}
+        {/* Top-left AI Camera Toggle */}
         <button
           type="button"
           onClick={toggleMode}
-          className="absolute top-4 left-4 z-10 inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full bg-black/45 hover:bg-black/65 backdrop-blur-md text-white text-[12px] font-semibold border border-white/20 cursor-pointer transition"
+          className="absolute top-4 left-4 z-10 inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full bg-black/50 hover:bg-black/70 backdrop-blur-md text-white text-[12px] font-semibold border border-white/25 cursor-pointer transition"
         >
-          <span>{liveCamera ? "Exit AI Camera" : "Live AI Camera"}</span>
+          <span>{liveCamera ? "Switch to Demo" : "Enable AI Camera"}</span>
         </button>
 
         {/* Top-right Frosted Timer Pill */}
@@ -298,14 +339,21 @@ export function PoseCameraStage({
           {timerText}
         </div>
 
-        {/* Live AI Posture Feedback Pill */}
+        {/* Live AI Movement Guidance Coach Pill */}
         {liveCamera && postureTip && (
-          <div className="absolute bottom-16 left-1/2 -translate-x-1/2 z-10 px-3.5 py-1.5 rounded-full bg-[#15422E]/90 text-[#D0E9D5] text-[12px] font-semibold whitespace-nowrap shadow-md">
+          <div
+            aria-live="polite"
+            className={`absolute bottom-16 left-1/2 -translate-x-1/2 z-10 px-4 py-1.5 rounded-full text-[12px] font-semibold whitespace-nowrap shadow-lg border transition ${
+              isAligned
+                ? "bg-[#15422E]/92 text-[#D0E9D5] border-[#34D399]/50"
+                : "bg-[#242824]/90 text-[#F7F5F0] border-white/20"
+            }`}
+          >
             {postureTip}
           </div>
         )}
 
-        {/* Bottom-center Status Pill (matching Figma) */}
+        {/* Bottom-center Status Pill */}
         <div className="absolute bottom-5 left-1/2 -translate-x-1/2 z-10 inline-flex items-center gap-2 px-4 py-2 rounded-full bg-white shadow-md">
           <span
             className={`w-2.5 h-2.5 rounded-full ${
@@ -319,27 +367,141 @@ export function PoseCameraStage({
       </div>
 
       {cameraError && (
-        <div className="rounded-xl bg-[#FEF3F2] border border-[#D92D20]/25 px-3.5 py-2 text-[12px] text-[#D92D20]">
-          {cameraError} Showing guided demonstration instead.
+        <div className="rounded-xl bg-[#EFEEEB] border border-[#E5E4DE] px-3.5 py-2.5 flex items-center justify-between gap-2 text-[12px] text-[#414943]">
+          <span>Camera unavailable ({cameraError}). Using guided demo.</span>
+          <button
+            type="button"
+            onClick={() => setLiveCamera(true)}
+            className="font-semibold text-[#1F4E46] underline shrink-0 cursor-pointer"
+          >
+            Retry Camera
+          </button>
         </div>
       )}
     </div>
   );
 }
 
+function evaluateMovement(
+  category: string,
+  stepIndex: number,
+  lm: Landmark[],
+  baselineRef: React.MutableRefObject<number | null>
+): { aligned: boolean; message: string } {
+  const nose = lm[0];
+  const lEar = lm[7];
+  const rEar = lm[8];
+  const lSh = lm[11];
+  const rSh = lm[12];
+
+  const shoulderMidX = (lSh.x + rSh.x) / 2;
+  const shoulderMidY = (lSh.y + rSh.y) / 2;
+  const shoulderTilt = lSh.y - rSh.y;
+  const headOffset = nose.x - shoulderMidX;
+
+  if (baselineRef.current === null) {
+    baselineRef.current = shoulderMidY;
+  }
+
+  if (category === "Eyes") {
+    const earMidX = (lEar.x + rEar.x) / 2;
+    const earSpan = Math.max(0.05, Math.abs(lEar.x - rEar.x));
+    const headTurnRatio = Math.abs(nose.x - earMidX) / earSpan;
+    if (headTurnRatio > 0.28) {
+      return {
+        aligned: true,
+        message: "Great — eyes resting away from screen ✓",
+      };
+    }
+    return {
+      aligned: false,
+      message: "Gently look away from your screen toward a distant point",
+    };
+  }
+
+  if (category === "Mind") {
+    const breathDelta = shoulderMidY - baselineRef.current;
+    if (Math.abs(shoulderTilt) > 0.04) {
+      return {
+        aligned: false,
+        message: "Level your shoulders and settle comfortably",
+      };
+    }
+    if (breathDelta > 0.012) {
+      return {
+        aligned: true,
+        message: "Slow exhale — shoulders softening nicely ✓",
+      };
+    }
+    return {
+      aligned: true,
+      message: "Steady posture — breathe slowly in & out ✓",
+    };
+  }
+
+  // Body practices (step-aware coaching)
+  if (Math.abs(shoulderTilt) > 0.032) {
+    return {
+      aligned: false,
+      message:
+        shoulderTilt > 0
+          ? "Gently lower your right shoulder to level up"
+          : "Gently lower your left shoulder to level up",
+    };
+  }
+
+  if (stepIndex === 0) {
+    if (Math.abs(headOffset) > 0.06) {
+      return {
+        aligned: false,
+        message: "Center your head calmly above your shoulders",
+      };
+    }
+    return {
+      aligned: true,
+      message: "Great seated posture — shoulders balanced ✓",
+    };
+  }
+
+  if (stepIndex === 1) {
+    const drop = shoulderMidY - baselineRef.current;
+    if (drop > 0.008) {
+      return {
+        aligned: true,
+        message: "Nice shoulder drop — hold and breathe slowly ✓",
+      };
+    }
+    return {
+      aligned: true,
+      message: "Soften your shoulders downward as you exhale",
+    };
+  }
+
+  if (Math.abs(headOffset) <= 0.05) {
+    return {
+      aligned: true,
+      message: "Returned to neutral alignment ✓",
+    };
+  }
+  return {
+    aligned: false,
+    message: "Bring your head gently back to center",
+  };
+}
+
 function drawCyanPose(
   ctx: CanvasRenderingContext2D,
   lm: Landmark[],
   w: number,
-  h: number
+  h: number,
+  aligned: boolean
 ) {
   ctx.save();
-  ctx.shadowColor = "#34D399";
+  ctx.shadowColor = aligned ? "#34D399" : "#F59E0B";
   ctx.shadowBlur = 12;
-  ctx.strokeStyle = "#5CF2DB";
+  ctx.strokeStyle = aligned ? "#5CF2DB" : "#FCD34D";
   ctx.lineWidth = 3;
 
-  // Neck midpoint between shoulders + nose/chin cue
   const lSh = lm[11];
   const rSh = lm[12];
   const neckX = ((lSh.x + rSh.x) / 2) * w;
@@ -352,7 +514,6 @@ function drawCyanPose(
   ctx.lineTo(rSh.x * w, rSh.y * h);
   ctx.stroke();
 
-  // Spine center
   const lHip = lm[23];
   const rHip = lm[24];
   const hipMidX = ((lHip.x + rHip.x) / 2) * w;
@@ -375,8 +536,11 @@ function drawCyanPose(
     ctx.stroke();
   }
 
-  ctx.fillStyle = "#A7FBF0";
+  // Draw head/eye tracking dot too
+  const nose = lm[0];
+  ctx.fillStyle = aligned ? "#A7FBF0" : "#FDE68A";
   const points = [
+    [nose.x * w, nose.y * h],
     [neckX, neckY],
     [shMidX, shMidY],
     [hipMidX, hipMidY],

@@ -11,7 +11,7 @@ function SessionInner() {
   const { id } = useParams<{ id: string }>();
   const router = useRouter();
   const params = useSearchParams();
-  const { privacy, updatePrivacy } = useNuvera();
+  const { updatePrivacy } = useNuvera();
   const practice = PRACTICES.find((p) => p.id === id) ?? PRACTICES[0];
 
   const totalSteps = practice.steps.length;
@@ -128,8 +128,11 @@ function SessionInner() {
           <PoseCameraStage
             category={practice.category}
             stepIndex={stepIdx}
+            stepTitle={currentStep.title}
+            stepInstruction={currentStep.instruction}
             timerText={`${mins}:${secs}`}
-            defaultCameraOn={privacy.camera}
+            voiceActive={voiceActive}
+            defaultCameraOn={true}
             onCameraToggle={(enabled) => updatePrivacy({ camera: enabled })}
           />
         </div>
